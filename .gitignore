@@ -15,6 +15,7 @@ venv_old_broken/
 # ── 构建产物 ──
 engines/rust/
 build/dist/
+build/dist_*/
 build/build/
 *.exe
 *.pdb
@@ -47,6 +48,7 @@ anykey-filter-driver/build.log
 
 # ── 发布产物 ──
 build/release/
+build/release_*/
 AnyKey_v*.zip
 build/*.zip
 
