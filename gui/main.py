@@ -767,7 +767,7 @@ class AnyKeyApp(ctk.CTk):
         self._dev_canvas.bind("<Configure>", lambda e: self._dev_canvas.itemconfig("inner", width=e.width))
         btn_bar = ctk.CTkFrame(inner, fg_color="transparent")
         btn_bar.pack(fill="x", pady=(2,0))
-        self._refresh_btn = ctk.CTkButton(btn_bar, text="刷新", command=self._refresh_devices,
+        self._refresh_btn = ctk.CTkButton(btn_bar, text="刷新", command=self._refresh_devices_and_check,
                       fg_color=_THEME["blue"], hover_color=_THEME["blue_h"],
                       text_color="white", corner_radius=6, width=56, height=24,
                       font=("Microsoft YaHei",11))
@@ -782,6 +782,9 @@ class AnyKeyApp(ctk.CTk):
         self._refresh_devices()
         # 设备行建好后应用一次联动状态：驱动不可用 / 便携模式 → 设备栏整体置灰
         self._apply_backend_ui()
+        # 启动时检测一次：有键鼠在场却没挂上驱动（换 USB 口 / 换 HUB 后常见）
+        # 有的话按钮会变成橙色的「修复」
+        self._update_refresh_button()
 
     def _build_global_entry_row(self):
         """设备栏顶部『基础设置』伪条目：点击进入全局基础层编辑。"""
@@ -820,6 +823,151 @@ class AnyKeyApp(ctk.CTk):
                 _w.bind("<Button-1>", lambda _e=None: self._select_edit_target(None))
             except Exception:
                 pass
+
+    # ──────────────────────────────────────────────
+    # 设备重新挂载（刷新按钮的真实作用）
+    # ──────────────────────────────────────────────
+    def _set_status(self, text):
+        """状态栏写字（status_var 在分片启动期间可能还没建）。"""
+        var = getattr(self, 'status_var', None)
+        if var is not None:
+            try:
+                var.set(text)
+            except Exception:
+                pass
+
+    def _driver_mode_active(self):
+        """当前是否真的在用驱动（只有这种时候"挂载"才有意义）。"""
+        try:
+            return bool(self._driver_ok) and not bool(self._backend_var.get())
+        except Exception:
+            return False
+
+    def _unbound_devices(self):
+        """在场、但 UpperFilters 里没有 anykey_flt 的键鼠。只读，不写注册表。"""
+        try:
+            from lib import devbind
+            return devbind.find_unbound()
+        except Exception:
+            return []
+
+    def _update_refresh_button(self, unbound=None):
+        """让「刷新」按钮自己表达"有设备需要修"。
+
+        为什么不用状态栏：本项目根本没有 status_var —— 全代码只有
+        getattr(self,'status_var',None) 的读取，从来没有赋值，写进去是空操作。
+        而按钮文字是用户会主动看的东西，且「刷新」/「修复」都是两个字，
+        宽度不变，不会引起布局跳动。
+        """
+        btn = getattr(self, '_refresh_btn', None)
+        if btn is None:
+            return
+        if unbound is None:
+            unbound = self._unbound_devices() if self._driver_mode_active() else []
+        try:
+            if unbound:
+                btn.configure(text="修复", fg_color=_THEME["orange"],
+                              hover_color=_THEME["orange_h"])
+            else:
+                btn.configure(text="刷新", fg_color=_THEME["blue"],
+                              hover_color=_THEME["blue_h"])
+        except Exception:
+            pass
+
+    def _refresh_devices_and_check(self):
+        """「刷新」按钮入口。
+
+        只调 _refresh_devices() 永远看不到新设备 —— ENUM 只返回已挂载的设备，
+        所以刷新必须顺带检测"在场却未挂载"的键鼠，并让用户就地修掉。
+        """
+        self._refresh_devices()
+
+        unbound = self._unbound_devices()
+        self._update_refresh_button(unbound)
+        if not unbound:
+            return
+
+        # 便携模式 / 驱动不可用：挂不挂驱动都无所谓，别打扰用户
+        if not self._driver_mode_active():
+            return
+
+        names = []
+        for d in unbound[:6]:
+            names.append("· %s %s" % ("鼠标" if d.cls == "mouse" else "键盘",
+                                      d.instance_id.split("\\")[0]))
+        if len(unbound) > 6:
+            names.append("… 等 %d 台" % len(unbound))
+
+        msg = ("检测到 %d 台键鼠在场，但 AnyKey 驱动没有挂上去。\n"
+               "常见于换 USB 口、换 HUB、或 Windows 更新重新枚举了设备。\n\n"
+               "%s\n\n"
+               "现在修复？（会请求一次管理员授权；修复时这些设备会短暂离线 1-3 秒）"
+               % (len(unbound), "\n".join(names)))
+        if not messagebox.askyesno("重新挂载设备", msg):
+            return
+
+        self._start_remount([d.instance_id for d in unbound])
+
+    def _start_remount(self, instance_ids):
+        """后台跑提权子进程，主线程只负责界面状态。"""
+        if getattr(self, "_remount_running", False):
+            return
+        self._remount_running = True
+        btn = getattr(self, "_refresh_btn", None)
+        if btn is not None:
+            try:
+                btn.configure(state="disabled", text="修复中")
+            except Exception:
+                pass
+        self._set_status("正在重新挂载 %d 台设备…（如弹出授权窗口请点「是」）"
+                         % len(instance_ids))
+
+        def worker():
+            try:
+                from lib import devbind
+                status, report, detail = devbind.run_elevated_remount(instance_ids)
+            except Exception as e:
+                status, report, detail = ("error", None, "%s: %s" % (type(e).__name__, e))
+            try:
+                self.after(0, lambda: self._on_remount_done(status, report, detail))
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_remount_done(self, status, report, detail):
+        self._remount_running = False
+        btn = getattr(self, "_refresh_btn", None)
+        if btn is not None:
+            try:
+                btn.configure(state="normal")
+            except Exception:
+                pass
+
+        if status == "cancelled":
+            self._update_refresh_button()
+            self._set_status("已取消重新挂载")
+            return
+        if status == "error" or not report:
+            self._set_status("重新挂载失败")
+            messagebox.showerror("重新挂载失败", detail or "未知错误")
+            return
+
+        steps = report.get("steps") or []
+        if report.get("ok"):
+            self._refresh_devices()
+            self._update_refresh_button()
+            self._set_status(report.get("reason", "已重新挂载"))
+            messagebox.showinfo(
+                "已重新挂载",
+                "%s\n\n还要再点一次：系统托盘菜单 →「重载配置」，"
+                "让引擎重新识别设备编号。" % report.get("reason", ""))
+        else:
+            self._update_refresh_button()
+            self._set_status("重新挂载未完成")
+            messagebox.showwarning(
+                "重新挂载未完成",
+                "\n".join(steps[-8:]) or report.get("reason", "未知原因"))
 
     def _refresh_devices(self):
         for w in self._dev_list.winfo_children():
@@ -5212,6 +5360,62 @@ class AnyKeyApp(ctk.CTk):
         if status:
             status.set("✓ 配置已保存")
 
+def _run_remount_cli(argv):
+    """提权子进程入口：执行设备重新挂载，把结果写成 JSON 交给主进程。
+
+    为什么是"再启动一个自己"而不是在 GUI 里直接写：写 Enum 键需要管理员，
+    而 UAC 无法提升**当前**进程，只能新起一个。这个进程复用同一个 exe，
+    保证行为与 GUI 内检测逻辑完全一致（同一份 lib/devbind.py）。
+    """
+    import traceback
+
+    report_path = None
+    ids = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--report" and i + 1 < len(argv):
+            report_path = argv[i + 1]
+            i += 2
+            continue
+        if a == "--device" and i + 1 < len(argv):
+            ids.append(argv[i + 1])
+            i += 2
+            continue
+        i += 1
+
+    payload = {"ok": False, "reason": "", "steps": []}
+    try:
+        from lib import devbind
+        rep = devbind.remount(ids or None)
+        payload = {
+            "ok": rep.ok,
+            "reason": rep.reason,
+            "bound": rep.bound,
+            "failed": rep.failed,
+            "rolled_back": rep.rolled_back,
+            "steps": rep.to_lines(),
+            "devices": [
+                {"instance_id": d.instance_id, "cls": d.cls,
+                 "name": d.name, "error": d.error}
+                for d in rep.devices
+            ],
+        }
+    except Exception as e:
+        payload["reason"] = "%s: %s" % (type(e).__name__, e)
+        payload["steps"] = [traceback.format_exc()]
+
+    if report_path:
+        try:
+            import json as _json
+            with open(report_path, "w", encoding="utf-8") as f:
+                _json.dump(payload, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    return 0 if payload.get("ok") else 1
+
+
 def _ensure_single_instance():
     """Windows 命名互斥体防止重复启动"""
     global _MUTEX
@@ -5232,6 +5436,10 @@ def _ensure_single_instance():
 
 # ──────────────────────────────────────────────
 if __name__ == "__main__":
+    # 提权子进程必须在单实例检查**之前**分流：主 GUI 已持有
+    # "AnyKey_SingleInstance" 互斥体，否则子进程会把自己当成重复实例踢掉。
+    if "--remount-devices" in sys.argv:
+        sys.exit(_run_remount_cli(sys.argv[1:]))
     _ensure_single_instance()
     try:
         app = AnyKeyApp()
